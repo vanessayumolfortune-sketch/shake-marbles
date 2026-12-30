@@ -1,0 +1,286 @@
+name: Build Shake Marbles
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mkdir -p src res/xml res/drawable classes
+          cat > src/MarbleWallpaper.java <<'END_FILE'
+          package app.shakemarbles;
+
+          import android.graphics.*;
+          import android.hardware.*;
+          import android.service.wallpaper.WallpaperService;
+          import android.view.*;
+
+          public class MarbleWallpaper extends WallpaperService {
+            // Easy things to change
+            static final int[] COLORS = {0xFFFF6B5E, 0xFFFFC145, 0xFF2EC4A6, 0xFF4D9DFF, 0xFFF78FB8, 0xFFF4EFE2};
+            static final int[] BACKGROUND = {0xFF0D1430, 0xFF1D2A5C, 0xFF4A3A78};
+            static final int MARBLES = 38;
+            static final float SHAKE_POWER = 2.6f;
+
+            @Override public Engine onCreateEngine() { return new Marbles(); }
+
+            static class Ball { float x, y, vx, vy, r; Bitmap img; }
+
+            static float rand(float a, float b) { return a + (float) Math.random() * (b - a); }
+
+            static Bitmap sprite(float r, int color) {
+              int n = Math.max(2, (int) Math.ceil(r * 2));
+              Bitmap b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(b);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              p.setColor(color);
+              c.drawCircle(r, r, r - 1, p);
+              p.setColor(0xFF000000);
+              p.setShader(new RadialGradient(r * .8f, r * .75f, r * 1.3f,
+                  new int[]{0x000A0E28, 0x1F0A0E28, 0x990A0E28}, new float[]{.15f, .65f, 1f}, Shader.TileMode.CLAMP));
+              c.drawCircle(r, r, r - 1, p);
+              p.setShader(new RadialGradient(r * 1.3f, r * 1.4f, r * .55f, 0x6BFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+              c.drawCircle(r, r, r - 1, p);
+              p.setShader(null);
+              p.setColor(0xCCFFFFFF);
+              c.rotate(-34, r * .64f, r * .5f);
+              c.drawOval(new RectF(r * .39f, r * .36f, r * .89f, r * .64f), p);
+              return b;
+            }
+
+            class Marbles extends Engine implements SensorEventListener, Choreographer.FrameCallback {
+              float W, H, D = 1, gx = 0, gy = 9.8f, slowX = 0, slowY = 9.8f, kickX, kickY;
+              Ball[] balls = new Ball[0];
+              final Paint bg = new Paint(), pic = new Paint(Paint.FILTER_BITMAP_FLAG);
+              SensorManager sensors;
+              boolean visible, running;
+              long last;
+              int calm, idle;
+
+              @Override public void onCreate(SurfaceHolder h) {
+                super.onCreate(h);
+                setTouchEventsEnabled(true);
+                sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+              }
+
+              @Override public void onVisibilityChanged(boolean v) {
+                visible = v;
+                sensors.unregisterListener(this);
+                if (v) {
+                  Sensor s = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  if (s != null) sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+                  wake();
+                } else stop();
+              }
+
+              @Override public void onSurfaceChanged(SurfaceHolder h, int f, int w, int ht) {
+                super.onSurfaceChanged(h, f, w, ht);
+                D = getResources().getDisplayMetrics().density;
+                float nw = w / D, nh = ht / D;
+                bg.setShader(new LinearGradient(0, 0, 0, nh, BACKGROUND, null, Shader.TileMode.CLAMP));
+                if (nw != W || nh != H || balls.length == 0) {
+                  W = nw; H = nh;
+                  float unit = (float) Math.sqrt(W * H) / 560;
+                  Ball[] made = new Ball[MARBLES];
+                  for (int i = 0; i < MARBLES; i++) {
+                    Ball b = new Ball();
+                    b.r = (i % 7 == 0 ? rand(42, 50) : rand(17, 34)) * unit;
+                    b.x = rand(b.r, W - b.r); b.y = rand(b.r, H - b.r);
+                    b.img = sprite(b.r * D, COLORS[i % COLORS.length]);
+                    made[i] = b;
+                  }
+                  balls = made;
+                }
+                draw();
+                wake();
+              }
+
+              @Override public void onSurfaceRedrawNeeded(SurfaceHolder h) { draw(); }
+              @Override public void onSurfaceDestroyed(SurfaceHolder h) { visible = false; stop(); super.onSurfaceDestroyed(h); }
+              @Override public void onDestroy() { stop(); if (sensors != null) sensors.unregisterListener(this); super.onDestroy(); }
+
+              @Override public void onAccuracyChanged(Sensor s, int a) {}
+              @Override public void onSensorChanged(SensorEvent e) {
+                float x = -e.values[0], y = e.values[1];
+                slowX += (x - slowX) * .12f; slowY += (y - slowY) * .12f;
+                float dx = x - slowX, dy = y - slowY, force = (float) Math.hypot(dx, dy);
+                if (Math.hypot(slowX - gx, slowY - gy) > .35) { gx = slowX; gy = slowY; wake(); }
+                if (force > 4) {
+                  kickX += dx * SHAKE_POWER; kickY += dy * SHAKE_POWER;
+                  if (force > 11) {
+                    float p = force * 14;
+                    for (Ball b : balls) { b.vx += rand(-p, p); b.vy += rand(-p, p); }
+                  }
+                  wake();
+                }
+              }
+
+              @Override public void onTouchEvent(MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a != MotionEvent.ACTION_DOWN && a != MotionEvent.ACTION_MOVE) return;
+                float power = a == MotionEvent.ACTION_DOWN ? 1100 : 260, tx = e.getX() / D, ty = e.getY() / D;
+                for (Ball b : balls) {
+                  float dx = b.x - tx, dy = b.y - ty, d = Math.max(.01f, (float) Math.hypot(dx, dy));
+                  if (d < 150) { float f = (1 - d / 150) * power; b.vx += dx / d * f; b.vy += dy / d * f; }
+                }
+                wake();
+              }
+
+              void wake() {
+                calm = 0; idle = 0;
+                if (running || !visible || balls.length == 0) return;
+                running = true; last = 0;
+                Choreographer.getInstance().postFrameCallback(this);
+              }
+              void stop() { running = false; Choreographer.getInstance().removeFrameCallback(this); }
+
+              @Override public void doFrame(long now) {
+                if (!running) return;
+                float dt = last == 0 ? .016f : Math.min((now - last) / 1e9f, .033f);
+                last = now;
+                float moved = 0;
+                float[] ox = new float[balls.length], oy = new float[balls.length];
+                for (int i = 0; i < balls.length; i++) { ox[i] = balls[i].x; oy[i] = balls[i].y; }
+                step(dt / 2); step(dt / 2);
+                kickX *= .8f; kickY *= .8f;
+                draw();
+                for (int i = 0; i < balls.length; i++)
+                  moved = Math.max(moved, (float) Math.hypot(balls[i].x - ox[i], balls[i].y - oy[i]));
+                calm = moved < .25f ? calm + 1 : 0;
+                if (calm > 40 || ++idle > 480) { // marbles are still: rest to save battery
+                  running = false;
+                  for (Ball b : balls) b.vx = b.vy = 0;
+                  return;
+                }
+                Choreographer.getInstance().postFrameCallback(this);
+              }
+
+              float bounce(float v) { return Math.abs(v) > 90 ? -.6f * v : 0; }
+
+              void step(float dt) {
+                float ax = (gx + kickX) * 150, ay = (gy + kickY) * 150;
+                for (Ball b : balls) {
+                  b.vx = (b.vx + ax * dt) * .996f; b.vy = (b.vy + ay * dt) * .996f;
+                  float v = (float) Math.hypot(b.vx, b.vy);
+                  if (v > 2600) { b.vx *= 2600 / v; b.vy *= 2600 / v; }
+                  b.x += b.vx * dt; b.y += b.vy * dt;
+                }
+                for (int k = 0; k < 4; k++) {
+                  for (int i = 0; i < balls.length; i++) for (int j = i + 1; j < balls.length; j++) {
+                    Ball a = balls[i], b = balls[j];
+                    float dx = b.x - a.x, dy = b.y - a.y, m = a.r + b.r, d2 = dx * dx + dy * dy;
+                    if (d2 >= m * m) continue;
+                    float d = Math.max(.01f, (float) Math.sqrt(d2)), nx = dx / d, ny = dy / d;
+                    float ma = a.r * a.r, mb = b.r * b.r, t = ma + mb, o = (m - d) * .8f;
+                    a.x -= nx * o * mb / t; a.y -= ny * o * mb / t;
+                    b.x += nx * o * ma / t; b.y += ny * o * ma / t;
+                    float vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+                    if (vn < 0) {
+                      float imp = -(1 + (vn < -90 ? .55f : 0)) * vn;
+                      a.vx -= nx * imp * mb / t; a.vy -= ny * imp * mb / t;
+                      b.vx += nx * imp * ma / t; b.vy += ny * imp * ma / t;
+                    }
+                  }
+                  for (Ball b : balls) {
+                    if (b.x < b.r) { b.x = b.r; if (b.vx < 0) b.vx = bounce(b.vx); }
+                    if (b.x > W - b.r) { b.x = W - b.r; if (b.vx > 0) b.vx = bounce(b.vx); }
+                    if (b.y < b.r) { b.y = b.r; if (b.vy < 0) b.vy = bounce(b.vy); }
+                    if (b.y > H - b.r) { b.y = H - b.r; if (b.vy > 0) b.vy = bounce(b.vy); }
+                  }
+                }
+              }
+
+              void draw() {
+                SurfaceHolder h = getSurfaceHolder();
+                Canvas c = null;
+                try {
+                  c = h.lockHardwareCanvas();
+                  if (c == null) return;
+                  c.save();
+                  c.scale(D, D);
+                  c.drawRect(0, 0, W, H, bg);
+                  c.restore();
+                  for (Ball b : balls) c.drawBitmap(b.img, (b.x - b.r) * D, (b.y - b.r) * D, pic);
+                } catch (IllegalStateException | IllegalArgumentException e) {
+                  // the screen went away while drawing; the next frame will redraw
+                } finally {
+                  if (c != null) try { h.unlockCanvasAndPost(c); } catch (RuntimeException e) { }
+                }
+              }
+            }
+          }
+          END_FILE
+          cat > src/MainActivity.java <<'END_FILE'
+          package app.shakemarbles;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              try {
+                startActivity(new Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).putExtra(
+                    WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, new ComponentName(this, MarbleWallpaper.class)));
+              } catch (ActivityNotFoundException e) {
+                Toast.makeText(this, "Open Wallpapers, then Live wallpapers, then Shake Marbles", Toast.LENGTH_LONG).show();
+              }
+              finish();
+            }
+          }
+          END_FILE
+          cat > AndroidManifest.xml <<'END_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.shakemarbles">
+            <uses-feature android:name="android.software.live_wallpaper" android:required="true"/>
+            <application android:label="Shake Marbles" android:icon="@drawable/icon" android:allowBackup="false">
+              <activity android:name=".MainActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".MarbleWallpaper" android:label="Shake Marbles" android:exported="true"
+                  android:permission="android.permission.BIND_WALLPAPER">
+                <intent-filter><action android:name="android.service.wallpaper.WallpaperService"/></intent-filter>
+                <meta-data android:name="android.service.wallpaper" android:resource="@xml/wallpaper"/>
+              </service>
+            </application>
+          </manifest>
+          END_FILE
+          cat > res/xml/wallpaper.xml <<'END_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <wallpaper xmlns:android="http://schemas.android.com/apk/res/android" android:thumbnail="@drawable/icon"/>
+          END_FILE
+          cat > res/drawable/icon.xml <<'END_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#1D2A5C" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#FFC145" android:pathData="M54,18a18,18 0 1,0 0.1,0z"/>
+            <path android:fillColor="#FF6B5E" android:pathData="M33,50a19,19 0 1,0 0.1,0z"/>
+            <path android:fillColor="#4D9DFF" android:pathData="M74,50a19,19 0 1,0 0.1,0z"/>
+          </vector>
+          END_FILE
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | grep -E '/[0-9.]+$' | sort -V | tail -1)
+          JAR=$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | grep -E 'android-[0-9.]+/' | sort -V | tail -1)
+          echo "Using $BT and $JAR"
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o app.apk -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 35 --version-code 1 --version-name 1.0 res.zip
+          javac -source 8 -target 8 -classpath "$JAR" -d classes src/*.java
+          "$BT/d8" --release --lib "$JAR" --min-api 26 --output . $(find classes -name '*.class')
+          zip -q app.apk classes.dex
+          "$BT/zipalign" -f 4 app.apk aligned.apk
+          keytool -genkeypair -keystore key.jks -storepass marbles -keypass marbles -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Shake Marbles"
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:marbles --out ShakeMarbles.apk aligned.apk
+          "$BT/apksigner" verify ShakeMarbles.apk
+          gh release create "v$GITHUB_RUN_NUMBER" ShakeMarbles.apk --repo "$GITHUB_REPOSITORY" --title "Shake Marbles $GITHUB_RUN_NUMBER" --notes "Tap ShakeMarbles.apk below to download."
