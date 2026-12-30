@@ -1,0 +1,398 @@
+name: Build Shake Hearts 2
+on:
+  push:
+    paths: ['.github/workflows/hearts2.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mkdir -p src res/xml res/drawable classes
+          cat > src/HeartWallpaper.java <<'END_FILE'
+          package app.shakehearts2;
+
+          import android.graphics.*;
+          import android.hardware.*;
+          import android.service.wallpaper.WallpaperService;
+          import android.view.*;
+          import java.io.File;
+
+          public class HeartWallpaper extends WallpaperService {
+            // Easy things to change
+            static final int[] COLORS = {0xFFFF4D6D, 0xFFFF8FAB, 0xFFE63956, 0xFFFFC2D1, 0xFFFF6B8B};
+            static final int[] BACKGROUND = {0xFF0D1430, 0xFF1D2A5C, 0xFF4A3A78};
+            static final int SHIRT = 0xFF2EC4A6, PANTS = 0xFFC99A6B, SHOES = 0xFFF4EFE2;
+            static final int HEARTS = 38;
+            static final float SHAKE_POWER = 2.6f;
+
+            // what a chocolate is doing
+            static final int LOOSE = 0, HELD = 1, TO_MOUTH = 2, EATEN = 3;
+
+            @Override public Engine onCreateEngine() { return new Hearts(); }
+
+            static class Ball { float x, y, vx, vy, r, a, w, side, top, bottom, timer; boolean choco; int mode; Bitmap img; }
+
+            static float rand(float a, float b) { return a + (float) Math.random() * (b - a); }
+
+            static Path heart(float r) {
+              Path p = new Path();
+              p.moveTo(0, r * .95f);
+              p.cubicTo(-r * .45f, r * .55f, -r * 1.05f, r * .15f, -r * 1.05f, -r * .35f);
+              p.cubicTo(-r * 1.05f, -r * 1.0f, -r * .25f, -r * 1.1f, 0, -r * .45f);
+              p.cubicTo(r * .25f, -r * 1.1f, r * 1.05f, -r * 1.0f, r * 1.05f, -r * .35f);
+              p.cubicTo(r * 1.05f, r * .15f, r * .45f, r * .55f, 0, r * .95f);
+              p.close();
+              return p;
+            }
+
+            static Bitmap sprite(float r, int color) {
+              int n = Math.max(2, (int) Math.ceil(r * 2.2f));
+              Bitmap b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(b);
+              c.translate(n / 2f, n / 2f);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Path h = heart(r);
+              p.setColor(color);
+              c.drawPath(h, p);
+              p.setColor(0xFF000000);
+              p.setShader(new RadialGradient(-r * .3f, -r * .4f, r * 1.6f,
+                  new int[]{0x003A0820, 0x143A0820, 0x803A0820}, new float[]{.2f, .55f, 1f}, Shader.TileMode.CLAMP));
+              c.drawPath(h, p);
+              p.setShader(null);
+              p.setColor(0xCCFFFFFF);
+              c.rotate(-34);
+              c.drawOval(new RectF(-r * .5f, -r * .85f, -r * .02f, -r * .6f), p);
+              return b;
+            }
+
+            static Bitmap chocolateBar(float r) {
+              int n = Math.max(2, (int) Math.ceil(r * 2.2f));
+              Bitmap b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(b);
+              c.translate(n / 2f, n / 2f);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              float w = r * .7f, h = r * .98f, cell = r * .62f;
+              p.setColor(0xFF6B3A20);
+              c.drawRoundRect(new RectF(-w, -h, w, h), r * .14f, r * .14f, p);
+              for (int x = 0; x < 2; x++) for (int y = 0; y < 3; y++) {
+                float l = -cell - r * .02f + x * (cell + r * .04f), t = -cell * 1.5f - r * .04f + y * (cell + r * .04f), g = r * .07f;
+                p.setColor(0xFFB97848); // light edge
+                c.drawRoundRect(new RectF(l, t, l + cell, t + cell), r * .08f, r * .08f, p);
+                p.setColor(0xFF4F2814); // dark edge
+                c.drawRoundRect(new RectF(l + g * .7f, t + g * .7f, l + cell, t + cell), r * .08f, r * .08f, p);
+                p.setColor(0xFF8A4F2D);
+                c.drawRoundRect(new RectF(l + g, t + g, l + cell - g, t + cell - g), r * .05f, r * .05f, p);
+              }
+              return b;
+            }
+
+            class Hearts extends Engine implements SensorEventListener, Choreographer.FrameCallback {
+              float W, H, D = 1, gx = 0, gy = 9.8f, slowX = 0, slowY = 9.8f, kickX, kickY;
+              Ball[] balls = new Ball[0];
+              final Paint bg = new Paint(), pic = new Paint(Paint.FILTER_BITMAP_FLAG);
+              SensorManager sensors;
+              final Guy guy = new Guy();
+              boolean visible, running;
+              long last;
+              int calm, idle;
+
+              @Override public void onCreate(SurfaceHolder h) {
+                super.onCreate(h);
+                setTouchEventsEnabled(true);
+                sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+              }
+
+              @Override public void onVisibilityChanged(boolean v) {
+                visible = v;
+                sensors.unregisterListener(this);
+                if (v) {
+                  guy.load(new File(getFilesDir(), "face.png"));
+                  Sensor s = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  if (s != null) sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+                  wake();
+                } else stop();
+              }
+
+              @Override public void onSurfaceChanged(SurfaceHolder h, int f, int w, int ht) {
+                super.onSurfaceChanged(h, f, w, ht);
+                D = getResources().getDisplayMetrics().density;
+                float nw = w / D, nh = ht / D;
+                bg.setShader(new LinearGradient(0, 0, 0, nh, BACKGROUND, null, Shader.TileMode.CLAMP));
+                if (nw != W || nh != H || balls.length == 0) {
+                  W = nw; H = nh;
+                  float unit = (float) Math.sqrt(W * H) / 560;
+                  Ball[] made = new Ball[HEARTS + 1];
+                  for (int i = 0; i < HEARTS; i++) {
+                    Ball b = new Ball();
+                    boolean choco = i % 2 == 1; // every second one is a mini chocolate
+                    b.r = (choco ? rand(15, 20) : i % 7 == 0 ? rand(42, 50) : rand(17, 34)) * unit;
+                    b.choco = choco;
+                    b.a = rand(-.6f, .6f);
+                    b.x = rand(b.r, W - b.r); b.y = rand(b.r, H - b.r);
+                    b.img = choco ? chocolateBar(b.r * D) : sprite(b.r * D, COLORS[i % COLORS.length]);
+                    b.side = b.top = b.bottom = b.r;
+                    made[i] = b;
+                  }
+                  // he is the last piece, so he flies, falls and bumps like the others
+                  float u = Guy.unit(W, H);
+                  Ball g = new Ball();
+                  g.r = 21 * u; g.side = 44 * u; g.top = 60 * u; g.bottom = 50 * u + H * .07f;
+                  g.x = W / 2; g.y = H * .5f;
+                  made[HEARTS] = g;
+                  balls = made;
+                }
+                draw();
+                wake();
+              }
+
+              @Override public void onSurfaceRedrawNeeded(SurfaceHolder h) { draw(); }
+              @Override public void onSurfaceDestroyed(SurfaceHolder h) { visible = false; stop(); super.onSurfaceDestroyed(h); }
+              @Override public void onDestroy() { stop(); if (sensors != null) sensors.unregisterListener(this); super.onDestroy(); }
+
+              @Override public void onAccuracyChanged(Sensor s, int a) {}
+              @Override public void onSensorChanged(SensorEvent e) {
+                float x = -e.values[0], y = e.values[1];
+                slowX += (x - slowX) * .12f; slowY += (y - slowY) * .12f;
+                float dx = x - slowX, dy = y - slowY, force = (float) Math.hypot(dx, dy);
+                if (Math.hypot(slowX - gx, slowY - gy) > .35) { gx = slowX; gy = slowY; wake(); }
+                if (force > 1.5f) { guy.push(dx, dy, force); wake(); }
+                if (force > 4) {
+                  kickX += dx * SHAKE_POWER; kickY += dy * SHAKE_POWER;
+                  if (force > 11) {
+                    float p = force * 14;
+                    for (Ball b : balls) { b.vx += rand(-p, p); b.vy += rand(-p, p); }
+                    if (balls.length > 0) { // a shake sends him up, then back down
+                      Ball g = balls[HEARTS];
+                      if (g.y > H * .5f) g.vy -= force * 32; else if (g.y < H * .22f) g.vy += force * 32;
+                    }
+                  }
+                  wake();
+                }
+              }
+
+              @Override public void onTouchEvent(MotionEvent e) {
+                int a = e.getActionMasked();
+                if (balls.length == 0) return;
+                float px = e.getX() / D, py = e.getY() / D;
+                Ball held = null;
+                for (Ball b : balls) if (b.mode == HELD) held = b;
+                if (a == MotionEvent.ACTION_DOWN) {
+                  if (held != null) held.mode = LOOSE;
+                  held = null;
+                  float best = 34;
+                  for (Ball b : balls) {
+                    float d = (float) Math.hypot(b.x - px, b.y - py);
+                    if (b.choco && b.mode == LOOSE && d < best) { best = d; held = b; }
+                  }
+                  if (held != null) { held.mode = HELD; fingerX = downX = px; fingerY = downY = py; wake(); return; }
+                } else if (held != null) {
+                  if (a == MotionEvent.ACTION_MOVE) { fingerX = px; fingerY = py; }
+                  else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    float[] m = guy.mouth(balls[HEARTS].x, balls[HEARTS].y, Guy.unit(W, H));
+                    boolean tap = a == MotionEvent.ACTION_UP && Math.hypot(px - downX, py - downY) < 12;
+                    held.mode = tap || Math.hypot(held.x - m[0], held.y - m[1]) < 60 ? TO_MOUTH : LOOSE;
+                  }
+                  wake();
+                  return;
+                }
+                if (a != MotionEvent.ACTION_DOWN && a != MotionEvent.ACTION_MOVE) return;
+                float power = a == MotionEvent.ACTION_DOWN ? 1100 : 260, tx = e.getX() / D, ty = e.getY() / D;
+                for (Ball b : balls) {
+                  float dx = b.x - tx, dy = b.y - ty, d = Math.max(.01f, (float) Math.hypot(dx, dy));
+                  if (d < 150) { float f = (1 - d / 150) * power; b.vx += dx / d * f; b.vy += dy / d * f; }
+                }
+                if (a == MotionEvent.ACTION_DOWN) if (balls.length > 0) { guy.push(0, 0, 22); balls[HEARTS].vy -= 900; }
+                wake();
+              }
+
+              void wake() {
+                calm = 0; idle = 0;
+                if (running || !visible || balls.length == 0) return;
+                running = true; last = 0;
+                Choreographer.getInstance().postFrameCallback(this);
+              }
+              void stop() { running = false; Choreographer.getInstance().removeFrameCallback(this); }
+
+              @Override public void doFrame(long now) {
+                if (!running) return;
+                float dt = last == 0 ? .016f : Math.min((now - last) / 1e9f, .033f);
+                last = now;
+                float moved = 0;
+                float[] ox = new float[balls.length], oy = new float[balls.length];
+                for (int i = 0; i < balls.length; i++) { ox[i] = balls[i].x; oy[i] = balls[i].y; }
+                step(dt / 2); step(dt / 2);
+                if (feed(dt)) { calm = 0; idle = 0; }
+                guy.step(dt / 2, gx, balls[HEARTS].vx); guy.step(dt / 2, gx, balls[HEARTS].vx);
+                kickX *= .8f; kickY *= .8f;
+                draw();
+                for (int i = 0; i < balls.length; i++)
+                  moved = Math.max(moved, (float) Math.hypot(balls[i].x - ox[i], balls[i].y - oy[i]));
+                calm = moved < .25f && guy.still() ? calm + 1 : 0;
+                if (calm > 40 || ++idle > 480) { // marbles are still: rest to save battery
+                  running = false;
+                  for (Ball b : balls) b.vx = b.vy = b.w = 0;
+                  return;
+                }
+                Choreographer.getInstance().postFrameCallback(this);
+              }
+
+              float bounce(float v) { return Math.abs(v) > 90 ? -.6f * v : 0; }
+
+              /** Moves chocolates that are held, flying to his mouth, or eaten. */
+              boolean feed(float dt) {
+                if (balls.length == 0) return false;
+                Ball g = balls[HEARTS];
+                float[] m = guy.mouth(g.x, g.y, Guy.unit(W, H));
+                float near = 9999;
+                boolean busy = guy.chew > 0;
+                guy.chew = Math.max(0, guy.chew - dt);
+                for (Ball b : balls) {
+                  if (b.mode == LOOSE) continue;
+                  busy = true;
+                  if (b.mode == EATEN) {
+                    b.timer -= dt;
+                    if (b.timer <= 0) { b.mode = LOOSE; b.x = rand(b.r, W - b.r); b.y = b.r; b.vx = b.vy = 0; } // a new one falls in
+                    continue;
+                  }
+                  boolean held = b.mode == HELD;
+                  float k = Math.min(1, dt * (held ? 22 : 8));
+                  b.x += ((held ? fingerX : m[0]) - b.x) * k;
+                  b.y += ((held ? fingerY - 26 : m[1]) - b.y) * k;
+                  b.vx = b.vy = 0;
+                  float d = (float) Math.hypot(b.x - m[0], b.y - m[1]);
+                  near = Math.min(near, d);
+                  if (d < (held ? 20 : 12)) { b.mode = EATEN; b.timer = 2.5f; guy.chew = 1.1f; }
+                }
+                guy.open = near < 120;
+                return busy;
+              }
+              float fingerX, fingerY, downX, downY;
+
+              void step(float dt) {
+                float ax = (gx + kickX) * 150, ay = (gy + kickY) * 150;
+                for (Ball b : balls) {
+                  if (b.mode != LOOSE) continue;
+                  b.vx = (b.vx + ax * dt) * .996f; b.vy = (b.vy + ay * dt) * .996f;
+                  float v = (float) Math.hypot(b.vx, b.vy);
+                  if (v > 2600) { b.vx *= 2600 / v; b.vy *= 2600 / v; }
+                  b.x += b.vx * dt; b.y += b.vy * dt;
+                  b.w += (b.vx / b.r * .6f - b.w) * Math.min(1, dt * 5);
+                  b.a += b.w * dt;
+                }
+                for (int k = 0; k < 4; k++) {
+                  for (int i = 0; i < balls.length; i++) for (int j = i + 1; j < balls.length; j++) {
+                    Ball a = balls[i], b = balls[j];
+                    if (a.mode != LOOSE || b.mode != LOOSE) continue;
+                    float dx = b.x - a.x, dy = b.y - a.y, m = a.r + b.r, d2 = dx * dx + dy * dy;
+                    if (d2 >= m * m) continue;
+                    float d = Math.max(.01f, (float) Math.sqrt(d2)), nx = dx / d, ny = dy / d;
+                    float ma = a.r * a.r, mb = b.r * b.r, t = ma + mb, o = (m - d) * .8f;
+                    a.x -= nx * o * mb / t; a.y -= ny * o * mb / t;
+                    b.x += nx * o * ma / t; b.y += ny * o * ma / t;
+                    float vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+                    if (vn < 0) {
+                      float imp = -(1 + (vn < -90 ? .55f : 0)) * vn;
+                      a.vx -= nx * imp * mb / t; a.vy -= ny * imp * mb / t;
+                      b.vx += nx * imp * ma / t; b.vy += ny * imp * ma / t;
+                    }
+                  }
+                  for (Ball b : balls) {
+                    if (b.mode != LOOSE) continue;
+                    if (b.x < b.side) { b.x = b.side; if (b.vx < 0) b.vx = bounce(b.vx); }
+                    if (b.x > W - b.side) { b.x = W - b.side; if (b.vx > 0) b.vx = bounce(b.vx); }
+                    if (b.y < b.top) { b.y = b.top; if (b.vy < 0) b.vy = bounce(b.vy); }
+                    if (b.y > H - b.bottom) { b.y = H - b.bottom; if (b.vy > 0) b.vy = bounce(b.vy); }
+                  }
+                }
+              }
+
+              void draw() {
+                if (balls.length == 0) return;
+                SurfaceHolder h = getSurfaceHolder();
+                Canvas c = null;
+                try {
+                  c = h.lockHardwareCanvas();
+                  if (c == null) return;
+                  c.save();
+                  c.scale(D, D);
+                  c.drawRect(0, 0, W, H, bg);
+                  c.restore();
+                  for (Ball b : balls) {
+                    if (b.img == null || b.mode != LOOSE) continue;
+                    c.save();
+                    c.translate(b.x * D, b.y * D);
+                    c.rotate((float) Math.toDegrees(b.a));
+                    c.drawBitmap(b.img, -b.img.getWidth() / 2f, -b.img.getHeight() / 2f, pic);
+                    c.restore();
+                  }
+                  Ball g = balls[HEARTS];
+                  c.save();
+                  c.scale(D, D);
+                  guy.draw(c, g.x, g.y, Guy.unit(W, H));
+                  c.restore();
+                  for (Ball b : balls) if (b.mode == HELD || b.mode == TO_MOUTH) {
+                    float big = b.mode == HELD ? 1.35f : 1.1f;
+                    c.save();
+                    c.translate(b.x * D, b.y * D);
+                    c.scale(big, big);
+                    c.rotate((float) Math.toDegrees(b.a));
+                    c.drawBitmap(b.img, -b.img.getWidth() / 2f, -b.img.getHeight() / 2f, pic);
+                    c.restore();
+                  }
+                } catch (IllegalStateException | IllegalArgumentException e) {
+                  // the screen went away while drawing; the next frame will redraw
+                } finally {
+                  if (c != null) try { h.unlockCanvasAndPost(c); } catch (RuntimeException e) { }
+                }
+              }
+            }
+          }
+          END_FILE
+          cat > src/Guy.java <<'END_FILE'
+          package app.shakehearts2;
+
+          import android.graphics.*;
+          import java.io.File;
+
+          /** The toy guy. Every joint is a springy hinge, so he wobbles when the phone moves. */
+          class Guy {
+            static final float SIZE = .45f; // 1 is big, .5 is small
+            static final int HEAD = 0, ARM_L = 1, ARM_R = 2, ELBOW_L = 3, ELBOW_R = 4,
+                LEG_L = 5, LEG_R = 6, KNEE_L = 7, KNEE_R = 8, BODY = 9, N = 10;
+            static final float[] REST = {0, .4f, -.4f, .15f, -.15f, .1f, -.1f, 0, 0, 0};
+            static final float[] MIN = {-.55f, -.3f, -2.9f, -1.3f, -1.5f, -.7f, -1.1f, -1.2f, -1.2f, -.3f};
+            static final float[] MAX = {.55f, 2.9f, .3f, 1.5f, 1.3f, 1.1f, .7f, 1.2f, 1.2f, .3f};
+            static final float[] LOOSE = {4, 9, 9, 7, 7, 6, 6, 6, 6, 1.6f};
+            final float[] ang = REST.clone(), vel = new float[N];
+            float fx, fy, lean, leanV, wild;
+            int skin = 0xFFE0A77D;
+            Bitmap face;
+            Bitmap openFace;  // the second head, with his mouth open
+            boolean open;     // a chocolate is close
+            float chew;       // seconds of chewing left
+            boolean cutout; // true when the picture is a head with a see-through background
+            long faceTime = -1;
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG),
+                pic = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG),
+                photo = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            final Path love = HeartWallpaper.heart(5);
+
+            Guy() {
+              line.setStyle(Paint.Style.STROKE);
+              line.setStrokeCap(Paint.Cap.ROUND);
+            }
+
+            /** The photo stays in this app's private storage on the phone. */
+            void load(File f) {
+              long t = f.lastModified();
+              if (t == faceTime) return;
+              faceT
